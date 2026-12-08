@@ -1,111 +1,88 @@
 pipeline {
-    agent {
-        docker {
-            image 'maven:3.9.16-eclipse-temurin-21'
-        }
-    }
+    agent none
 
     options {
-        skipDefaultCheckout()
         disableConcurrentBuilds()
         timestamps()
     }
 
-    parameters {
-        booleanParam(
-            name: 'PUBLISH',
-            defaultValue: false,
-            description: 'Push the image after the SonarQube Quality Gate passes'
-        )
-        string(
-            name: 'DOCKERHUB_IMAGE',
-            defaultValue: '',
-            description: 'Docker Hub repository, for example rubercuellar/spring-petclinic-rest',
-            trim: true
-        )
-    }
-
     stages {
-        stage('Build') {
-            steps {
-                deleteDir()
-
-                script {
-                    def scmVars = checkout scm
-                    env.IMAGE_TAG = scmVars.GIT_COMMIT.take(12)
-                }
-
-                sh 'mvn -B -ntp clean compile'
-            }
-        }
-
-        stage('Testing (JUnit + JaCoCo)') {
-            steps {
-                sh 'mvn -B -ntp test jacoco:report'
-                sh 'test -s target/site/jacoco/jacoco.xml'
-            }
-            post {
-                always {
-                    junit 'target/surefire-reports/TEST-*.xml'
+        stage('CI') {
+            agent {
+                docker {
+                    image 'maven:3.9.16-eclipse-temurin-21'
                 }
             }
-        }
 
-        stage('SonarQube') {
-            steps {
-                withSonarQubeEnv('sonarqube') {
-                    sh '''
-                        set +x
-                        mvn -B -ntp org.sonarsource.scanner.maven:sonar-maven-plugin:5.1.0.4751:sonar \
-                            -Dsonar.projectKey=petclinic-rest \
-                            -Dsonar.host.url="$SONAR_HOST_URL" \
-                            -Dsonar.token="$SONAR_AUTH_TOKEN" \
-                            -Dsonar.coverage.jacoco.xmlReportPaths=target/site/jacoco/jacoco.xml
-                    '''
-                }
+            environment {
+                HOME = "${WORKSPACE}"
+                MAVEN_OPTS = "-Dmaven.repo.local=${WORKSPACE}/.m2/repository"
+                SONAR_USER_HOME = "${WORKSPACE}/.sonar"
             }
-        }
 
-        stage('Quality Gate') {
-            steps {
-                timeout(time: 10, unit: 'MINUTES') {
-                    waitForQualityGate abortPipeline: true
+            stages {
+                stage('Build') {
+                    steps {
+                        sh '''
+                            mvn -B -ntp clean package -DskipTests
+
+                            set -- target/spring-petclinic-rest-*.jar
+                            test "$#" -eq 1
+                            jar tf "$1" > target/jar-contents.txt
+                            grep -q '^BOOT-INF/lib/.*[.]jar$' target/jar-contents.txt
+                        '''
+                    }
                 }
-            }
-        }
 
-        stage('Package FAT JAR') {
-            steps {
-                sh '''
-                    mvn -B -ntp -DskipTests package
-                    set -- target/spring-petclinic-rest-*.jar
-                    test "$#" -eq 1
-                    jar tf "$1" > target/jar-contents.txt
-                    grep -q '^BOOT-INF/lib/.*[.]jar$' target/jar-contents.txt
-                '''
+                stage('Testing (JUnit + JaCoCo)') {
+                    steps {
+                        sh 'mvn -B -ntp test jacoco:report'
+                        sh 'test -s target/site/jacoco/jacoco.xml'
+                    }
 
-                script {
-                    if (params.PUBLISH) {
+                    post {
+                        always {
+                            junit 'target/surefire-reports/TEST-*.xml'
+                        }
+                    }
+                }
+
+                stage('Sonar') {
+                    steps {
+                        withSonarQubeEnv('sonarqube') {
+                            sh '''
+                                set +x
+                                mvn -B -ntp org.sonarsource.scanner.maven:sonar-maven-plugin:5.1.0.4751:sonar \
+                                    -Dsonar.projectKey=petclinic-rest \
+                                    -Dsonar.host.url="$SONAR_HOST_URL" \
+                                    -Dsonar.token="$SONAR_AUTH_TOKEN" \
+                                    -Dsonar.coverage.jacoco.xmlReportPaths=target/site/jacoco/jacoco.xml
+                            '''
+                        }
+
+                        timeout(time: 10, unit: 'MINUTES') {
+                            waitForQualityGate abortPipeline: true
+                        }
+
                         stash(
                             name: 'docker-build-context',
-                            includes: 'Dockerfile,.dockerignore,target/spring-petclinic-rest-*.jar'
+                            includes: 'pom.xml,Dockerfile,.dockerignore,target/spring-petclinic-rest-*.jar'
                         )
                     }
                 }
             }
         }
 
-        stage('Publish to Docker Hub') {
-            when {
-                beforeAgent true
-                expression { params.PUBLISH }
-            }
-
+        stage('DockerHub') {
             agent {
                 docker {
-                    image 'docker:28-cli'
-                    args '--user 0:0 --volume /var/run/docker.sock:/var/run/docker.sock'
+                    image 'docker:29.8.0-cli'
+                    args '--group-add 988 -v /var/run/docker.sock:/var/run/docker.sock'
                 }
+            }
+
+            options {
+                skipDefaultCheckout()
             }
 
             steps {
@@ -113,30 +90,47 @@ pipeline {
                     deleteDir()
                     unstash 'docker-build-context'
 
-                    withCredentials([usernamePassword(
-                        credentialsId: 'dockerhub-credentials',
-                        usernameVariable: 'DOCKERHUB_USER',
-                        passwordVariable: 'DOCKERHUB_TOKEN'
-                    )]) {
-                        sh '''
-                            set +x
-                            printf '%s\\n' "$DOCKERHUB_IMAGE" |
-                                grep -Eq '^[a-z0-9][a-z0-9_-]*/[a-z0-9][a-z0-9._-]*$' || {
-                                    echo 'Set DOCKERHUB_IMAGE to namespace/repository.' >&2
-                                    exit 1
-                                }
+                    script {
+                        def pom = readMavenPom file: 'pom.xml'
 
-                            DOCKER_CONFIG=$(mktemp -d)
-                            export DOCKER_CONFIG
-                            trap 'rm -rf "$DOCKER_CONFIG"' EXIT
+                        withEnv(["IMAGE_NAME=${pom.artifactId}", "IMAGE_VERSION=${pom.version}"]) {
+                            withCredentials([usernamePassword(
+                                credentialsId: 'dockerhub-credentials',
+                                usernameVariable: 'DOCKER_USERNAME',
+                                passwordVariable: 'DOCKER_PASSWORD'
+                            )]) {
+                                sh '''
+                                    set +x
 
-                            image="docker.io/$DOCKERHUB_IMAGE:$IMAGE_TAG"
-                            printf '%s' "$DOCKERHUB_TOKEN" |
-                                docker login --username "$DOCKERHUB_USER" --password-stdin
+                                    DOCKER_CONFIG=$(mktemp -d)
+                                    export DOCKER_CONFIG
+                                    builder=''
 
-                            docker build --pull --tag "$image" .
-                            docker push "$image"
-                        '''
+                                    cleanup() {
+                                        if [ -n "$builder" ]; then
+                                            docker buildx rm "$builder" >/dev/null 2>&1 || true
+                                        fi
+                                        rm -rf "$DOCKER_CONFIG"
+                                    }
+                                    trap cleanup EXIT
+
+                                    printf '%s' "$DOCKER_PASSWORD" |
+                                        docker login --username "$DOCKER_USERNAME" --password-stdin
+
+                                    docker run --privileged --rm tonistiigi/binfmt --install amd64,arm64
+                                    builder=$(docker buildx create --driver docker-container)
+                                    docker buildx inspect "$builder" --bootstrap
+
+                                    image="docker.io/$DOCKER_USERNAME/$IMAGE_NAME"
+                                    docker buildx build \
+                                        --builder "$builder" \
+                                        --platform linux/amd64,linux/arm64 \
+                                        --tag "$image:$IMAGE_VERSION" \
+                                        --tag "$image:latest" \
+                                        --push .
+                                '''
+                            }
+                        }
                     }
                 }
             }
