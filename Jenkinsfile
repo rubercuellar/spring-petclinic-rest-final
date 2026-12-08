@@ -29,13 +29,10 @@ pipeline {
         stage('Build') {
             steps {
                 deleteDir()
-                checkout scm
 
                 script {
-                    env.IMAGE_TAG = sh(
-                        script: 'git rev-parse --short=12 HEAD',
-                        returnStdout: true
-                    ).trim()
+                    def scmVars = checkout scm
+                    env.IMAGE_TAG = scmVars.GIT_COMMIT.take(12)
                 }
 
                 sh 'mvn -B -ntp clean compile'
@@ -50,17 +47,13 @@ pipeline {
             post {
                 always {
                     junit 'target/surefire-reports/TEST-*.xml'
-                    archiveArtifacts(
-                        artifacts: 'target/site/jacoco/jacoco.xml',
-                        allowEmptyArchive: true
-                    )
                 }
             }
         }
 
         stage('SonarQube') {
             steps {
-                withSonarQubeEnv('SonarQube') {
+                withSonarQubeEnv('sonarqube') {
                     sh '''
                         set +x
                         mvn -B -ntp org.sonarsource.scanner.maven:sonar-maven-plugin:5.1.0.4751:sonar \
@@ -91,11 +84,6 @@ pipeline {
                     grep -q '^BOOT-INF/lib/.*[.]jar$' target/jar-contents.txt
                 '''
 
-                archiveArtifacts(
-                    artifacts: 'target/spring-petclinic-rest-*.jar',
-                    fingerprint: true
-                )
-
                 script {
                     if (params.PUBLISH) {
                         stash(
@@ -113,8 +101,12 @@ pipeline {
                 expression { params.PUBLISH }
             }
 
-            // Build and push on the host, which has the Docker CLI and daemon.
-            agent { label 'ubuntu-devops' }
+            agent {
+                docker {
+                    image 'docker:28-cli'
+                    args '--user 0:0 --volume /var/run/docker.sock:/var/run/docker.sock'
+                }
+            }
 
             steps {
                 dir('docker-build-context') {
@@ -141,9 +133,18 @@ pipeline {
                             image="docker.io/$DOCKERHUB_IMAGE:$IMAGE_TAG"
                             printf '%s' "$DOCKERHUB_TOKEN" |
                                 docker login --username "$DOCKERHUB_USER" --password-stdin
+
                             docker build --pull --tag "$image" .
                             docker push "$image"
                         '''
+                    }
+                }
+            }
+
+            post {
+                cleanup {
+                    dir('docker-build-context') {
+                        deleteDir()
                     }
                 }
             }
